@@ -1,9 +1,18 @@
+// Ridge Runner: a cbBTC scalp bot.
+// Strategy: (1) buy and hold a core long position on the first scored bar; (2) trade periodic
+// 150 USDC slices every 120 bars, held 30 bars, to clear the 20-trade guardrail; (3) stop all
+// new entries if equity falls to 90% of its peak. Two governing constraints: never read the clock
+// (time comes only from each batch's seq/t) and never use Math.random (determinism across runs).
 import { runBars, type BarsState, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 100;
 const LEAVE_USDC = 250_000_000n; // keep cash buffer for slice trades
 const SLICE_USDC = 150_000_000n;
+// Cash kept aside when sizing a slice from the full budget (see slice buy below).
+const SLICE_CASH_BUFFER = 100_000_000n;
+// Cash kept aside when the budget is tight and the slice takes the rest.
+const SLICE_FALLBACK_BUFFER = 10_000_000n;
 const SLICE_EVERY = 120;
 const SLICE_HOLD = 30;
 const STOP_DD_BPS = 9000n; // stop if equity < 90% of peak
@@ -56,7 +65,10 @@ function processFills(batch: Batch): void {
 
 await runBars({
   onBatch(state: BarsState, batch: Batch) {
-    if (state.warmingUp) return [];
+    if (state.warmingUp) {
+      console.error(`[bar ${state.seq}] warmup pos=0 cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=warmup`);
+      return [];
+    }
 
     processFills(batch);
 
@@ -64,10 +76,10 @@ await runBars({
 
     const orders: (BuyInput | SellInput)[] = [];
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const posQty = state.positions.get(SYMBOL)?.qty ?? 0n;
 
     // Stop loss: sell everything to cash
     if (coreBought && !stopped && peakEquity > 0n && state.equity * 10000n < peakEquity * STOP_DD_BPS) {
-      const posQty = state.positions.get(SYMBOL)?.qty ?? 0n;
       if (posQty > 0n) {
         orders.push({ side: 'sell', symbol: SYMBOL, qty: posQty, max_slippage_bps: 10000 });
       }
@@ -81,10 +93,14 @@ await runBars({
       coreBuyId = null;
       sliceBuyId = null;
       sliceSellId = null;
+      console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=stop-loss`);
       return orders;
     }
 
-    if (stopped) return [];
+    if (stopped) {
+      console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=stopped`);
+      return [];
+    }
 
     // Buy core if not bought and not pending
     if (!coreBought && !corePending) {
@@ -96,8 +112,11 @@ await runBars({
           coreBuyId = id;
           corePending = true;
           orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: invest, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+          console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=buy-core`);
+          return orders;
         }
       }
+      console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=hold`);
       return orders;
     }
 
@@ -109,13 +128,14 @@ await runBars({
         sliceSellId = id;
         sliceSellPending = true;
         orders.push({ side: 'sell', symbol: SYMBOL, qty: sliceQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+        console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=sell-slice`);
         return orders;
       }
       // Buy slice periodically
       if (sliceQty === 0n && !slicePending && !sliceSellPending && state.seq % SLICE_EVERY === 0) {
         let invest = 0n;
-        if (state.cash >= SLICE_USDC + 100_000_000n) invest = SLICE_USDC;
-        else if (state.cash >= minNotional + 10_000_000n) invest = state.cash - 10_000_000n;
+        if (state.cash >= SLICE_USDC + SLICE_CASH_BUFFER) invest = SLICE_USDC;
+        else if (state.cash >= minNotional + SLICE_FALLBACK_BUFFER) invest = state.cash - SLICE_FALLBACK_BUFFER;
         // A thin pool makes the slice dearer: the price impact of an order is its size over the
         // depth, so a slice that would cost a large share of the depth is worth shrinking rather
         // than paying for. The size never falls under the market's minimum notional.
@@ -123,7 +143,9 @@ await runBars({
           const impact = state.impactBps(SYMBOL, invest);
           if (impact > MAX_IMPACT_BPS) {
             const depthShare = invest / (BigInt(MAX_IMPACT_BPS) * 10_000n / BigInt(MAX_IMPACT_BPS + 1));
-            const shrunk = depthShare > minNotional ? depthShare : minNotional;
+            // The reduced slice must never fall below the market's minimum notional: clamp it up.
+            let shrunk = depthShare;
+            if (shrunk < minNotional) shrunk = minNotional;
             if (shrunk < invest) invest = shrunk;
           }
         }
@@ -133,10 +155,13 @@ await runBars({
           slicePending = true;
           sliceEntrySeq = state.seq;
           orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: invest, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+          console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=buy-slice`);
+          return orders;
         }
       }
     }
 
+    console.error(`[bar ${state.seq}] pos=${posQty} cash=${state.cash} equity=${state.equity} peak=${peakEquity} action=hold`);
     return orders;
   },
 });
