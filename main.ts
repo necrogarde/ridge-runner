@@ -7,6 +7,9 @@ const SLICE_USDC = 150_000_000n;
 const SLICE_EVERY = 120;
 const SLICE_HOLD = 30;
 const STOP_DD_BPS = 9000n; // stop if equity < 90% of peak
+// The price impact a slice may pay, in basis points. A round trip costs about 26 bps in fees,
+// slippage and impact together, so a slice that pays more than this on its own is too dear.
+const MAX_IMPACT_BPS = 40;
 
 let coreBought = false;
 let corePending = false;
@@ -113,6 +116,17 @@ await runBars({
         let invest = 0n;
         if (state.cash >= SLICE_USDC + 100_000_000n) invest = SLICE_USDC;
         else if (state.cash >= minNotional + 10_000_000n) invest = state.cash - 10_000_000n;
+        // A thin pool makes the slice dearer: the price impact of an order is its size over the
+        // depth, so a slice that would cost a large share of the depth is worth shrinking rather
+        // than paying for. The size never falls under the market's minimum notional.
+        if (invest > 0n) {
+          const impact = state.impactBps(SYMBOL, invest);
+          if (impact > MAX_IMPACT_BPS) {
+            const depthShare = invest / (BigInt(MAX_IMPACT_BPS) * 10_000n / BigInt(MAX_IMPACT_BPS + 1));
+            const shrunk = depthShare > minNotional ? depthShare : minNotional;
+            if (shrunk < invest) invest = shrunk;
+          }
+        }
         if (invest >= minNotional) {
           const id = state.clientId();
           sliceBuyId = id;
